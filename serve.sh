@@ -1,3 +1,3 @@
 #!/bin/bash
-cd "/mnt/h/GIT/SudokuGenerator"
+cd "$(dirname "$0")"
 python3 -m http.server 7890
