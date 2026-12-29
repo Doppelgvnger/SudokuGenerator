@@ -122,7 +122,7 @@
   #detail { font-size:0.75rem; color:#555; min-height:1em; letter-spacing:0.06em; }
 
   .warn-box { border:1px solid #5d4037; background:#1a1109; color:#ffcc80; padding:10px 14px; font-size:0.82rem; letter-spacing:0.04em; }
-  .hidden { display:none; }
+  .hidden { display:none !important; }
 
   #previews { display:flex; gap:20px; flex-wrap:wrap; justify-content:center; }
   #previews canvas { border:1px solid #333; width:240px; height:auto; background:#fff; }
@@ -151,6 +151,18 @@
   <div id="plan-stats" class="sub" style="text-align:left;color:#999"></div>
   <table class="plan" id="plan-table"></table>
   <div class="warn-box hidden" id="mismatch"></div>
+</div>
+
+<!-- SAMPLE PAGES -->
+<div class="panel hidden" id="panel-samples">
+  <div class="panel-title">Build from sample pages</div>
+  <label class="check"><input type="checkbox" id="opt-samples"> My PDF has only sample pages: repeat them to make the whole book</label>
+  <div id="sample-fields" class="hidden" style="display:flex;flex-direction:column;gap:12px;">
+    <div id="sample-counts" style="display:flex;flex-wrap:wrap;gap:14px 20px;"></div>
+    <div id="sample-outline" class="sub" style="text-align:left;color:#999"></div>
+    <div class="warn-box hidden" id="sample-errors"></div>
+    <div class="sub" style="text-align:left;color:#555">Enter how many puzzles you want. Pages with squares are repeated, all other pages stay as they are. Include one left-hand and one right-hand sample; several backgrounds alternate. A difficulty without its own color sample borrows another one.</div>
+  </div>
 </div>
 
 <!-- PALETTE -->
@@ -516,8 +528,105 @@ function detectBoxesFromCache(pc){
 function detect(){
   if (!pageCache) return null; // no PDF analyzed yet (e.g. palette tweaked early)
   const pages = pageCache.map((pc,i)=>({ index:i+1, Wpt:pc.Wpt, Hpt:pc.Hpt, items:pc.items, boxes:detectBoxesFromCache(pc) }));
-  analysis = { numPages: pageCache.length, pages };
+  analysis = $('opt-samples').checked ? expandSamples(pages) : { numPages: pageCache.length, pages };
   return analysis;
+}
+
+// ═══════════════════════════════════════════════════════
+// SAMPLE PAGES: turn a short PDF (front matter + a few sample pages) into the
+// page list of the whole book. Each output page is a copy of a source page's data
+// plus `src` (0-based source page); applySamplePages() repeats the real PDF pages
+// the same way. Everything downstream just sees a full-length manuscript.
+// ═══════════════════════════════════════════════════════
+const sampleCount = d => palOf(d).on ? Math.max(0, parseInt($('sc-'+d).value,10) || 0) : 0;
+const palOf = d => PALETTE.find(c=>c.key===d);
+
+function expandSamples(pages){
+  const kindOf = pg => (pg.boxes.find(b=>b.role==='puzzle') || pg.boxes[0] || {}).key || null;
+  const samples = {};                               // kind → its sample pages, in order
+  for (const pg of pages){ const k=kindOf(pg); if (k) (samples[k] = samples[k] || []).push(pg); }
+  const have = DIFF_ORDER.filter(d=>samples[d]);    // difficulties with their own color sample
+  const wanted = DIFF_ORDER.filter(sampleCount);
+  const out = [], outline = [], errors = [];
+
+  const addPage = (pg, key) => out.push({ ...pg, index:out.length+1, src:pg.index-1,
+    boxes: key ? pg.boxes.map(b=>({ ...b, key })) : pg.boxes });
+  // Left/right pages are mirrored, so use the samples from the same side of the spread.
+  const used = new Map();
+  const pick = pool => {
+    const side = pool.filter(pg => pg.index%2 === (out.length+1)%2), from = side.length ? side : pool;
+    const id = from.map(pg=>pg.index).join(), n = used.get(id) || 0;
+    used.set(id, n+1);
+    return from[n % from.length];
+  };
+  const note = (label, first) => {
+    const last = out.length;
+    if (last >= first) outline.push(`${first===last ? 'p '+first : 'pp '+first+'-'+last} ${label}`);
+  };
+  const addPuzzles = d => {
+    const need = sampleCount(d), pool = samples[d] || samples[have[0]], first = out.length+1;
+    let slots = 0, prev = 0;
+    while (slots < need){ const pg = pick(pool); addPage(pg, d); prev = slots; slots += pg.boxes.length; }
+    if (slots > need) errors.push(`${palOf(d).name}: ${need} puzzles leave the last page half empty. Use ${prev ? prev+' or ' : ''}${slots}.`);
+    note(palOf(d).name, first);
+  };
+  const addAnswers = () => {
+    const flat = wanted.flatMap(d => new Array(sampleCount(d)).fill(d)), first = out.length+1;
+    // Answer squares share one color; if some samples carry this difficulty's name, use those.
+    const names = (pg, d) => pg.items.map(it=>it.str).join('').replace(/\s/g,'').toLowerCase().includes(palOf(d).name.toLowerCase());
+    let slots = 0;
+    while (slots < flat.length){
+      const named = samples.answer.filter(pg=>names(pg, flat[slots]));
+      const pg = pick(named.length ? named : samples.answer);
+      addPage(pg); slots += pg.boxes.length;
+    }
+    if (slots > flat.length) errors.push(`Answers: ${flat.length} answers leave ${slots-flat.length} empty square(s) on the last page. Change the total number of puzzles.`);
+    note('Answers', first);
+  };
+
+  // A difficulty with no sample goes right after the closest easier one, or first of all.
+  const rank = d => DIFF_ORDER.indexOf(d);
+  const anchor = d => have.filter(h=>rank(h)<rank(d)).pop() || null;
+  const borrowed = a => wanted.filter(d=>!samples[d] && anchor(d)===a);
+  const done = new Set();
+  let fixedFrom = 0;
+  const closeFixed = () => { if (fixedFrom){ note('as is', fixedFrom); fixedFrom = 0; } };
+  if (!wanted.length) errors.push('Enter how many puzzles you want.');
+  else if (!have.length) errors.push('No puzzle sample page found. Check the placeholder colors below.');
+  else for (const pg of pages){
+    const k = kindOf(pg);
+    if (!k){ fixedFrom = fixedFrom || out.length+1; addPage(pg); continue; }
+    if (done.has(k)) continue;
+    closeFixed();
+    if (k==='answer') addAnswers();
+    else {
+      if (![...done].some(x=>x!=='answer')) borrowed(null).forEach(addPuzzles);
+      if (sampleCount(k)) addPuzzles(k);
+      borrowed(k).forEach(addPuzzles);
+    }
+    done.add(k);
+  }
+  closeFixed();
+  return { numPages:out.length, pages:out, outline, errors };
+}
+
+// Repeat the real PDF pages to match analysis.pages. A repeated page shares its artwork
+// and fonts with the original (only the page object is copied), so the file stays small.
+function applySamplePages(pdfDoc){
+  const { PDFName, PDFArray, PDFPage } = PDFLib, src = pdfDoc.getPages(), used = new Set();
+  for (const pg of src) for (const k of ['Resources','MediaBox','CropBox','Rotate']){  // these may live on a parent node
+    const v = pg.node.getInheritableAttribute(PDFName.of(k));
+    if (v) pg.node.set(PDFName.of(k), v);
+  }
+  const book = analysis.pages.map(({ src:i }) => {
+    if (!used.has(i)){ used.add(i); return src[i]; }
+    const leaf = src[i].node.clone(), contents = leaf.lookup(PDFName.of('Contents'));
+    if (contents instanceof PDFArray) leaf.set(PDFName.of('Contents'), contents.clone());  // own list: we append to it
+    ['Annots','StructParents','B'].forEach(k => leaf.delete(PDFName.of(k)));               // must belong to one page only
+    return PDFPage.of(leaf, pdfDoc.context.register(leaf), pdfDoc);
+  });
+  for (let n=src.length; n>0; n--) pdfDoc.removePage(0);
+  book.forEach(pg => pdfDoc.addPage(pg));
 }
 
 // reading order: top→bottom (PDF y desc) with row tolerance, then left→right
@@ -567,12 +676,22 @@ function renderPlanUI(){
   $('plan-table').innerHTML = rows;
 
   const mm = $('mismatch');
-  if (totalAns>0 && totalAns!==totalPuz){
+  if (totalAns>0 && totalAns!==totalPuz && !analysis.errors?.length){
     mm.classList.remove('hidden');
     mm.textContent = `⚠ ${totalPuz} puzzle slots but ${totalAns} answer slots. They should match so every puzzle has a solution. I'll fill in reading order and leave any extras blank.`;
   } else mm.classList.add('hidden');
 
-  $('btn-generate').disabled = totalPuz===0 && totalAns===0;
+  const errors = analysis.errors || [];
+  $('sample-fields').classList.toggle('hidden', !$('opt-samples').checked);
+  $('sample-outline').textContent = (analysis.outline || []).join(' · ');
+  $('sample-errors').classList.toggle('hidden', !errors.length);
+  $('sample-errors').textContent = errors.join(' ');
+  for (const d of DIFF_ORDER){
+    $('sc-'+d).previousElementSibling.textContent = palOf(d).name;
+    $('sc-'+d).parentElement.classList.toggle('hidden', !palOf(d).on);
+  }
+
+  $('btn-generate').disabled = (totalPuz===0 && totalAns===0) || errors.length>0;
 
   // palette counts
   for (const c of PALETTE){
@@ -1005,6 +1124,7 @@ async function buildBook(){
   const sudokuFont = outlineFont(fSudoku.bytes);
   const labelFont  = (fLabel===fSudoku) ? sudokuFont : outlineFont(fLabel.bytes);
   const pageFont   = (fPage===fSudoku)  ? sudokuFont : (fPage===fLabel ? labelFont : outlineFont(fPage.bytes));
+  if ($('opt-samples').checked) applySamplePages(pdfDoc);
   const pages = pdfDoc.getPages();
 
   // 3) place puzzles
@@ -1117,7 +1237,7 @@ async function handleFile(file){
   detect();
   renderPaletteUI();
   renderPlanUI();
-  ['panel-plan','panel-palette','panel-settings'].forEach(id=>$(id).classList.remove('hidden'));
+  ['panel-plan','panel-samples','panel-palette','panel-settings'].forEach(id=>$(id).classList.remove('hidden'));
   $('bar-track').style.display='none';
   const totalPuz = DIFF_ORDER.reduce((s,d)=>s+buildPlan().puzzleBoxes[d].length,0);
   setStatus(`Analyzed ${analysis.numPages} pages — ${totalPuz} puzzle slots found. Review colors & settings, then build.`, 'ok');
@@ -1133,6 +1253,11 @@ drop.ondragleave=()=>drop.classList.remove('drag');
 drop.ondrop=e=>{ e.preventDefault(); drop.classList.remove('drag'); handleFile(e.dataTransfer.files[0]); };
 $('btn-generate').onclick=()=>buildBook().catch(err=>{ setStatus('Error: '+err.message,'fail'); $('btn-generate').disabled=false; console.error(err); });
 $('btn-download-again').onclick=()=>{ if (lastOutput) downloadBlob(lastOutput.blob, lastOutput.name); };
+
+// sample pages
+$('sample-counts').innerHTML = DIFF_ORDER.map(d =>
+  `<div class="field"><label for="sc-${d}"></label><input type="number" id="sc-${d}" value="0" min="0" max="999" style="width:80px"></div>`).join('');
+for (const id of ['opt-samples', ...DIFF_ORDER.map(d=>'sc-'+d)]) $(id).oninput = () => { detect(); renderPlanUI(); };
 
 // fonts
 $('btn-addfont').onclick = triggerAddFont;
